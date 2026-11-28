@@ -1,0 +1,1153 @@
+#include "board_config.h"
+#include "HDMI.h"
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdalign.h>
+#include "hardware/dma.h"
+#include "hardware/pio.h"
+#include "pico/time.h"
+#include "pico/multicore.h"
+#include "hardware/clocks.h"
+#include "hardware/irq.h"
+
+// Globals expected by the driver - placed in scratch memory for fast ISR access
+int graphics_buffer_width = 320;
+int graphics_buffer_height = 240;
+int graphics_buffer_shift_x = 0;
+int graphics_buffer_shift_y = 0;
+enum graphics_mode_t hdmi_graphics_mode = GRAPHICSMODE_DEFAULT;
+
+// Graphics buffer pointer in scratch memory for fast DMA handler access
+static uint8_t * __scratch_y("hdmi_ptr") graphics_buffer = NULL;
+
+// CRT scanline effect: when active, every other display line is black
+static bool __scratch_y("hdmi_crt") crt_active = false;
+
+void graphics_set_crt_active(bool active) {
+    crt_active = active;
+}
+
+bool graphics_get_crt_active(void) {
+    return crt_active;
+}
+
+// Black & white mode: when active, palette colors are converted to greyscale
+void graphics_convert_all_palette(void);  // Forward declaration
+static bool __scratch_y("hdmi_bw") greyscale_active = false;
+
+void graphics_set_greyscale(bool active) {
+    if (greyscale_active == active) return;
+    greyscale_active = active;
+    // Reconvert entire palette with new greyscale setting
+    graphics_convert_all_palette();
+}
+
+bool graphics_get_greyscale(void) {
+    return greyscale_active;
+}
+
+// Convert RGB888 to greyscale using luminance formula (fast integer approx)
+// Y = (R*77 + G*150 + B*29) >> 8
+static inline uint32_t rgb_to_grey(uint32_t color888) {
+    uint8_t R = (color888 >> 16) & 0xff;
+    uint8_t G = (color888 >> 8) & 0xff;
+    uint8_t B = color888 & 0xff;
+    uint8_t Y = (uint8_t)((R * 77 + G * 150 + B * 29) >> 8);
+    return (Y << 16) | (Y << 8) | Y;
+}
+
+void graphics_set_buffer(uint8_t *buffer) {
+    graphics_buffer = buffer;
+}
+
+uint8_t* graphics_get_buffer(void) {
+    return graphics_buffer;
+}
+
+uint32_t graphics_get_width(void) {
+    return graphics_buffer_width;
+}
+
+uint32_t graphics_get_height(void) {
+    return graphics_buffer_height;
+}
+
+void graphics_set_res(int w, int h) {
+    graphics_buffer_width = w;
+    graphics_buffer_height = h;
+}
+
+void graphics_set_shift(int x, int y) {
+    graphics_buffer_shift_x = x;
+    graphics_buffer_shift_y = y;
+}
+
+uint8_t* get_line_buffer(int line) {
+    if (!graphics_buffer) return NULL;
+    if (line < 0 || line >= graphics_buffer_height) return NULL;
+    return graphics_buffer + line * graphics_buffer_width;
+}
+
+static struct video_mode_t video_mode[] = {
+    { // 640x480 60Hz
+        .h_total = 524,
+        .h_width = 480,
+        .freq = 60,
+        .vgaPxClk = 25175000
+    }
+};
+
+struct video_mode_t graphics_get_video_mode(int mode) {
+    return video_mode[0];
+}
+
+int get_video_mode() {
+    return 0;
+}
+
+void vsync_handler() {
+    // Optional: Add vsync callback if needed
+}
+
+// --- New HDMI Driver Code ---
+
+//PIO параметры
+static uint offs_prg0 = 0;
+static uint offs_prg1 = 0;
+
+//SM
+static int SM_video = -1;
+static int SM_conv = -1;
+
+//буфер  палитры 256 цветов в формате R8G8B8
+static uint32_t palette[256];
+
+// Substitute map for HDMI reserved sync-control indices (BASE_HDMI_CTRL_INX..BASE_HDMI_CTRL_INX+3)
+static uint8_t hdmi_color_substitute[4] = {0, 0, 0, 0};
+
+// Assembly-optimized functions
+extern void hdmi_copy_scanline_asm(uint8_t* dst, const uint8_t* src, uint32_t count, const uint8_t* subst);
+extern void hdmi_memset_fast(uint8_t* dst, uint8_t val, uint32_t count);
+extern uint64_t get_ser_diff_data_asm(uint16_t dataR, uint16_t dataG, uint16_t dataB);
+
+/* TMDS encoding lookup table - 256 entries (precomputed) */
+static const uint16_t tmds_table[256] = {
+    0x100, 0x1ff, 0x1fe, 0x101, 0x1fc, 0x103, 0x102, 0x1fd,
+    0x1f8, 0x107, 0x106, 0x1f9, 0x104, 0x1fb, 0x1fa, 0x105,
+    0x1f0, 0x10f, 0x10e, 0x1f1, 0x10c, 0x1f3, 0x1f2, 0x10d,
+    0x108, 0x1f7, 0x1f6, 0x109, 0x1f4, 0x10b, 0x2a0, 0x25f,
+    0x1e0, 0x11f, 0x11e, 0x1e1, 0x11c, 0x1e3, 0x1e2, 0x11d,
+    0x118, 0x1e7, 0x1e6, 0x119, 0x1e4, 0x11b, 0x2b0, 0x24f,
+    0x110, 0x1ef, 0x1ee, 0x111, 0x1ec, 0x113, 0x2b8, 0x247,
+    0x1e8, 0x117, 0x2bc, 0x243, 0x2be, 0x241, 0x240, 0x2bf,
+    0x1c0, 0x13f, 0x13e, 0x1c1, 0x13c, 0x1c3, 0x1c2, 0x13d,
+    0x138, 0x1c7, 0x1c6, 0x139, 0x1c4, 0x13b, 0x290, 0x26f,
+    0x130, 0x1cf, 0x1ce, 0x131, 0x1cc, 0x133, 0x298, 0x267,
+    0x1c8, 0x137, 0x29c, 0x263, 0x29e, 0x261, 0x260, 0x29f,
+    0x120, 0x1df, 0x1de, 0x121, 0x1dc, 0x123, 0x288, 0x277,
+    0x1d8, 0x127, 0x28c, 0x273, 0x28e, 0x271, 0x270, 0x28f,
+    0x1d0, 0x12f, 0x284, 0x27b, 0x286, 0x279, 0x278, 0x287,
+    0x282, 0x27d, 0x27c, 0x283, 0x27e, 0x281, 0x280, 0x27f,
+    0x180, 0x17f, 0x17e, 0x181, 0x17c, 0x183, 0x182, 0x17d,
+    0x178, 0x187, 0x186, 0x179, 0x184, 0x17b, 0x2d0, 0x22f,
+    0x170, 0x18f, 0x18e, 0x171, 0x18c, 0x173, 0x2d8, 0x227,
+    0x188, 0x177, 0x2dc, 0x223, 0x2de, 0x221, 0x220, 0x2df,
+    0x160, 0x19f, 0x19e, 0x161, 0x19c, 0x163, 0x2c8, 0x237,
+    0x198, 0x167, 0x2cc, 0x233, 0x2ce, 0x231, 0x230, 0x2cf,
+    0x190, 0x16f, 0x2c4, 0x23b, 0x2c6, 0x239, 0x238, 0x2c7,
+    0x2c2, 0x23d, 0x23c, 0x2c3, 0x23e, 0x2c1, 0x2c0, 0x23f,
+    0x140, 0x1bf, 0x1be, 0x141, 0x1bc, 0x143, 0x2e8, 0x217,
+    0x1b8, 0x147, 0x2ec, 0x213, 0x2ee, 0x211, 0x210, 0x2ef,
+    0x1b0, 0x14f, 0x2e4, 0x21b, 0x2e6, 0x219, 0x218, 0x2e7,
+    0x2e2, 0x21d, 0x21c, 0x2e3, 0x21e, 0x2e1, 0x2e0, 0x21f,
+    0x1a0, 0x15f, 0x2f4, 0x20b, 0x2f6, 0x209, 0x208, 0x2f7,
+    0x2f2, 0x20d, 0x20c, 0x2f3, 0x20e, 0x2f1, 0x2f0, 0x20f,
+    0x2fa, 0x205, 0x204, 0x2fb, 0x206, 0x2f9, 0x2f8, 0x207,
+    0x202, 0x2fd, 0x2fc, 0x203, 0x2fe, 0x201, 0x200, 0x2ff,
+};
+
+// Inline TMDS encoder using lookup table
+#define tmds_encode(d8) tmds_table[(uint8_t)(d8)]
+
+// Palette update flag - set by emulator, checked during vblank
+static volatile bool palette_dirty = false;
+static volatile bool full_palette_update_pending = false;  // Request full re-conversion
+static void apply_pending_palette(void);  // Forward declaration
+void graphics_convert_all_palette(void);  // Convert all palette to TMDS
+
+// HDMI sync control indices start at 251
+
+
+#define SCREEN_WIDTH (320)
+#define SCREEN_HEIGHT (240)
+
+// #define HDMI_WIDTH 480 //480 Default
+// #define HDMI_HEIGHT 644 //524 Default
+// #define HDMI_HZ 52 //60 Default
+
+//DMA каналы
+//каналы работы с первичным графическим буфером
+static int dma_chan_ctrl;
+static int dma_chan;
+//каналы работы с конвертацией палитры
+static int dma_chan_pal_conv_ctrl;
+static int dma_chan_pal_conv;
+
+//DMA буферы - placed in scratch memory for fast ISR access
+//основные строчные данные
+static uint32_t * __scratch_y("hdmi_ptr_3") dma_lines[2] = { NULL,NULL };
+static uint32_t * __scratch_y("hdmi_ptr_4") DMA_BUF_ADDR[2];
+
+//ДМА палитра для конвертации
+//в хвосте этой памяти выделяется dma_data
+//
+// Conversion table geometry:
+// M1/M2/C2: one color entry = 16 bytes = 4 words (2 x 64-bit TMDS
+//        symbols), table base 4KiB-aligned, X holds (base >> 12).
+// BOARD_OLIMEX (Olimex RP2350PC): one color entry = 32 bytes = 8 words
+//        (5 used: 2 symbols x 10 fields x 8 bits = 160 bits), table base
+//        8KiB-aligned, X holds (base >> 13). Same geometry as
+//        frank-c64-olimex BOARD_PC - identical serializer family.
+#ifdef BOARD_OLIMEX
+#define CONV_WORDS_PER_COLOR 8
+#define CONV_TABLE_ALIGN 8192
+#else
+#define CONV_WORDS_PER_COLOR 4
+#define CONV_TABLE_ALIGN 4096
+#endif
+#define CONV_TABLE_WORDS (256 * CONV_WORDS_PER_COLOR)
+
+alignas(CONV_TABLE_ALIGN) uint32_t conv_color[CONV_TABLE_WORDS + 200];
+
+//индекс, проверяющий зависание
+static uint32_t irq_inx = 0;
+
+/* Is the scanline interrupt meeting its deadline?
+ *
+ * The handler rewrites dma_lines[inx_buf_dma & 1], including the sync pulses,
+ * for the line the DMA is about to send. Arrive late and it writes over a
+ * buffer already being scanned out - the sync pattern is corrupted rather
+ * than merely the pixels, and the sink drops lock and reports NO SIGNAL
+ * while the emulator itself runs perfectly. That failure is indistinguishable
+ * from a dead video generator by counting interrupts alone, which is how
+ * "the HDMI generator is healthy, 31,471 IRQs/s" was recorded for a display
+ * that had no signal. The GAP is the measurement that separates them: it
+ * should be ~31.7 us, every time.
+ *
+ * Reset by the reader, so the max is per sample window rather than a
+ * high-water mark that stops moving. */
+volatile uint32_t frank_hdmi_irqs;      /* scanline interrupts serviced   */
+volatile uint32_t frank_hdmi_gap_max;   /* longest gap between them, us   */
+volatile uint32_t frank_hdmi_late;      /* gaps over twice the line time  */
+
+// External screen buffer and double-buffer index from main.c
+extern uint8_t SCREEN[2][256 * 224];
+extern volatile uint32_t current_buffer;
+
+//функции и константы HDMI
+
+#define BASE_HDMI_CTRL_INX (251)
+//программа конвертации адреса
+
+static inline uint32_t rgb_dist2(uint32_t a, uint32_t b) {
+    int dr = (int)((a >> 16) & 0xff) - (int)((b >> 16) & 0xff);
+    int dg = (int)((a >> 8) & 0xff) - (int)((b >> 8) & 0xff);
+    int db = (int)(a & 0xff) - (int)(b & 0xff);
+    return (uint32_t)(dr * dr + dg * dg + db * db);
+}
+
+/* Distance of current substitute[r] to reserved target palette[base+r].
+ * Kept in sync with hdmi_color_substitute[] so incremental updates can
+ * decide whether a newly-changed palette entry is a closer match without
+ * re-scanning the whole palette. */
+static uint32_t hdmi_substitute_dist[4] = {
+    0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu
+};
+
+/* Full recompute — O(4 * 256).  Called once at init and whenever a reserved
+ * palette entry (251-254) changes, since the old cached distance for that
+ * slot is no longer valid. */
+static void hdmi_recompute_color_substitute(void) {
+    const int base = BASE_HDMI_CTRL_INX;
+    for (int i = 0; i < 4; i++) {
+        const uint8_t reserved = (uint8_t)(base + i);
+        const uint32_t target = palette[reserved] & 0x00ffffff;
+
+        uint8_t best = 0;
+        uint32_t best_d = 0xffffffffu;
+        for (int j = 0; j < 256; j++) {
+            if (j >= base && j <= base + 3) continue; // don't map to sync-control indices
+            const uint32_t cand = palette[j] & 0x00ffffff;
+            const uint32_t d = rgb_dist2(target, cand);
+            if (d < best_d) {
+                best_d = d;
+                best = (uint8_t)j;
+                if (d == 0) break;
+            }
+        }
+
+        hdmi_color_substitute[i] = best;
+        hdmi_substitute_dist[i] = best_d;
+    }
+}
+
+/* Incremental update — O(4).  When a non-reserved palette entry j changes,
+ * check whether it's now a better match than the current substitute for
+ * each reserved slot.  Cheap enough to run on every palette write. */
+static void hdmi_update_color_substitute_one(uint8_t j) {
+    const int base = BASE_HDMI_CTRL_INX;
+    if (j >= base && j <= base + 3) return; // handled by full recompute elsewhere
+    const uint32_t cand = palette[j] & 0x00ffffff;
+    for (int i = 0; i < 4; i++) {
+        /* If our cached best is this very entry and it moved away, we'd
+         * need a full rescan to find the next-best.  Cheapest safe path:
+         * if j was the current substitute, force full recompute. */
+        if (hdmi_color_substitute[i] == j) {
+            hdmi_recompute_color_substitute();
+            return;
+        }
+        const uint32_t target = palette[base + i] & 0x00ffffff;
+        const uint32_t d = rgb_dist2(target, cand);
+        if (d < hdmi_substitute_dist[i]) {
+            hdmi_substitute_dist[i] = d;
+            hdmi_color_substitute[i] = j;
+        }
+    }
+}
+
+// Address-conversion program. Derivation for BOARD_OLIMEX (Olimex):
+// color table stride is 32 bytes (8 words, 5 used); the table base is
+// 8KiB-aligned: X holds (table_base >> 13) packed as 19 bits, so the
+// produced word address is (X << 13) | (color_index << 5).
+// IN right-shift inserts the source's low bits at the ISR MSB: "in osr, 8"
+// puts the color byte at ISR[31:24], then "in x, 19" shifts ISR right by 19
+// and inserts X[18:0] at ISR[31:13] -> ISR = (X<<13)|(byte<<5).
+// (Calibrated on the original M1/M2 program: in osr,8 + in x,20 yields
+// ISR = (X<<12)|(byte<<4), which maps a 16-byte stride onto a 4KiB-aligned
+// base - the exact same construction with a wider stride.)
+// Encoding of "in x, 19": 0x4000 | (1<<5 /*src X*/) | 19 = 0x4033.
+// NOTE: 0x4053 would be "in y, 19" (src field bits[7:5] = 2 = Y) - wrong.
+#ifdef BOARD_OLIMEX
+uint16_t pio_program_instructions_conv_HDMI[] = {
+    //         //     .wrap_target
+    0x80a0, //  0: pull   block
+    0x40e8, //  1: in     osr, 8
+    0x4033, //  2: in     x, 19
+    0x8020, //  3: push   block
+    //     .wrap
+};
+#else
+uint16_t pio_program_instructions_conv_HDMI[] = {
+    //         //     .wrap_target
+    0x80a0, //  0: pull   block
+    0x40e8, //  1: in     osr, 8
+    0x4034, //  2: in     x, 20
+    0x8020, //  3: push   block
+    //     .wrap
+};
+#endif
+
+
+const struct pio_program pio_program_conv_addr_HDMI = {
+    .instructions = pio_program_instructions_conv_HDMI,
+    .length = 4,
+    .origin = -1,
+};
+
+//программа видеовывода
+// PIO instruction encoding (see pico-sdk pio_instructions.h):
+//   opcode OUT=011 [15:13] | delay/side-set [12:8] | dst [7:5] | bit count [4:0]
+// BOARD_OLIMEX (Olimex): 10 x "out pins, 8" with NO side-set and NO delay:
+//   pio_encode_out(pio_pins, 8) = 0x6000 | (0 << 5) | 8 = 0x6008 (delay 0).
+// The old M1/M2 program carried the clock on side-set bits [12:11]
+// (0x7006 = out pins,6 side 2, 0x6806 = out pins,6 side 1). For
+// BOARD_OLIMEX the clock pair is instead embedded in the 8-bit serialized
+// field (bits 2/3), so the side-set is removed entirely and every
+// instruction runs in a single PIO cycle, like before.
+// NOTE: 0x7008 (as once planned) would decode with sideset=0 as DELAY=16
+// (17 cycles per instruction) -> wrong pixel clock; 0x6008 is correct.
+#ifdef BOARD_OLIMEX
+static const uint16_t instructions_PIO_HDMI[] = {
+    0x6008, //  0: out    pins, 8
+    0x6008, //  1: out    pins, 8
+    0x6008, //  2: out    pins, 8
+    0x6008, //  3: out    pins, 8
+    0x6008, //  4: out    pins, 8
+    0x6008, //  5: out    pins, 8
+    0x6008, //  6: out    pins, 8
+    0x6008, //  7: out    pins, 8
+    0x6008, //  8: out    pins, 8
+    0x6008, //  9: out    pins, 8
+};
+#else
+static const uint16_t instructions_PIO_HDMI[] = {
+    0x7006, //  0: out    pins, 6         side 2
+    0x7006, //  1: out    pins, 6         side 2
+    0x7006, //  2: out    pins, 6         side 2
+    0x7006, //  3: out    pins, 6         side 2
+    0x7006, //  4: out    pins, 6         side 2
+    0x6806, //  5: out    pins, 6         side 1
+    0x6806, //  6: out    pins, 6         side 1
+    0x6806, //  7: out    pins, 6         side 1
+    0x6806, //  8: out    pins, 6         side 1
+    0x6806, //  9: out    pins, 6         side 1
+};
+#endif
+
+static const struct pio_program program_PIO_HDMI = {
+    .instructions = instructions_PIO_HDMI,
+    .length = 10,
+    .origin = -1,
+};
+#ifdef BOARD_OLIMEX
+// BOARD_OLIMEX (Olimex RP2350PC) rework: the video serializer uses
+// "out pins, 8" on pins 12..19 with NO side-set; the clock pair is
+// embedded in the serialized data stream.
+// 8-bit field layout (bit0 -> pin 12 ... bit7 -> pin 19):
+//   bit0/1 = D0 pair (12/13)  -> TMDS lane 0 = blue
+//   bit2/3 = CK pair (14/15)  -> pixel clock, embedded (no side-set)
+//   bit4/5 = D2 pair (16/17)  -> TMDS lane 2 = red
+//   bit6/7 = D1 pair (18/19)  -> TMDS lane 1 = green
+// (Channel-to-lane mapping derived from the original 6-bit packing:
+//  d6 = (bR<<4)|(bG<<2)|(bB<<0) over pins [D0N,D0P,D1N,D1P,D2N,D2P], i.e.
+//  D0=B, D1=G, D2=R - the HDMI-standard lane assignment.)
+//
+// Each field carries one TMDS bit period: bit0 = TMDS value on the "N" pin,
+// bit1 = inverted value on the "P" pin (same pair convention as the original
+// 6-bit packing; pairs are complemented when HDMI_PIN_invert_diffpairs is
+// set - 0 on BOARD_OLIMEX).
+// Field i carries TMDS bit (9-i). CK phase: fields with i >= 5 (TMDS bits
+// 0..4, the first five shifted out of each symbol) drive CK=0b10 (CKP=1)
+// exactly like the original "side 2" instructions; fields i < 5 (TMDS bits
+// 5..9) drive CK=0b01 (CKP=0) like the original "side 1", so the clock edge
+// still lands in the middle of the pixel (phase 5/5).
+//
+// Output: 5 x 32-bit words (160 bits = 2 TMDS symbols = 2 pixels), transmitted
+// word0 first, LSB-first inside a word:
+//   word0=[f9 f8 f7 f6] word1=[f5 f4 f3 f2] word2=[f1 f0 f9' f8']
+//   word3=[f7' f6' f5' f4'] word4=[f3' f2' f1' f0']
+// (fX = symbol 1 fields, fX' = symbol 2; f9 - TMDS bit 0 - is shifted out first.)
+static void get_ser_diff_data(const uint16_t dataR, const uint16_t dataG, const uint16_t dataB, bool invert_second, uint32_t out5[5]) {
+    uint8_t f[10];
+    for (int i = 0; i < 10; i++) {
+        uint8_t bG = (dataR >> (9 - i)) & 1;
+        uint8_t bR = (dataG >> (9 - i)) & 1;
+        uint8_t bB = (dataB >> (9 - i)) & 1;
+
+        bR |= (bR ^ 1) << 1;
+        bG |= (bG ^ 1) << 1;
+        bB |= (bB ^ 1) << 1;
+
+        if (HDMI_PIN_invert_diffpairs) {
+            bR ^= 0b11;
+            bG ^= 0b11;
+            bB ^= 0b11;
+        }
+
+        const uint8_t ck = (i >= 5) ? 0b10 : 0b01;
+        uint8_t d8;
+        if (HDMI_PIN_RGB_notBGR) {
+            // D0 pair = blue, D2 pair = red, D1 pair = green
+            // HW report (build-snes-2): red/green INVERTED on this board with
+            // this packing - swapped R/G fields (unlike c64-olimex where the
+            // 1:1 order was correct). With the crossed extraction above
+            // (bG = dataR, bR = dataG) this puts RED data on the D2/red lane
+            // (bit4/5) and GREEN data on the D1/green lane (bit6/7), matching
+            // the proven pico-nes-olimex OLIMEX packing. CK (bit2/3) and
+            // D0/blue (bit0/1) unchanged.
+            d8 = (uint8_t)((bR << 6) | (bG << 4) | (ck << 2) | (bB << 0));
+        }
+        else {
+            d8 = (uint8_t)((bB << 6) | (bG << 4) | (ck << 2) | (bR << 0));
+        }
+        f[i] = d8;
+    }
+
+    // Repack to transmission order (TMDS bits 0..9 = fields f[9]..f[0]).
+    // Symbol 2 replicates symbol 1; for palette entries the data diff pairs
+    // of the second symbol are inverted (DC balance across repeated pixels),
+    // mirroring the original 64-bit XOR mask 0x0003ffffffffffffl (= bits
+    // 0..49), which flips exactly the data pairs of TMDS bits 0..7 (fields
+    // d9..d2) and leaves TMDS bits 8/9 - including the XNOR mode flag - and
+    // the clock pair untouched. Decode-preserving proof (TMDS decoder:
+    // D[0]=q[0], D[i]=q[i]^q[i-1]^mode, mode=q[9]): with q[0..7] inverted,
+    // D'[1..7] = (~q[i])^(~q[i-1])^q[9] = D[i] (XNOR/XOR invariant under
+    // double complement); only D[0] flips (invisible 1-LSB color change).
+    // Pixel A (seq[0..9]) is never touched.
+    static const uint8_t sym2_invert[10] = {
+        // index = TMDS bit in transmission order (0 first)
+        0xF3, 0xF3, 0xF3, 0xF3, 0xF3, 0xF3, 0xF3, 0xF3, // TMDS bits 0..7: invert G/R/B pairs
+        0x00,                                            // TMDS bit 8: keep
+        0x00                                             // TMDS bit 9 (XNOR flag): keep
+    };
+    uint8_t seq[20];
+    for (int k = 0; k < 10; k++) {
+        const uint8_t v = f[9 - k];
+        seq[k] = v;
+        seq[10 + k] = (uint8_t)(invert_second ? (v ^ sym2_invert[k]) : v);
+    }
+    for (int w = 0; w < 5; w++) {
+        out5[w] = (uint32_t)seq[4 * w] | ((uint32_t)seq[4 * w + 1] << 8) |
+                  ((uint32_t)seq[4 * w + 2] << 16) | ((uint32_t)seq[4 * w + 3] << 24);
+    }
+}
+
+// Fill one color entry (CONV_WORDS_PER_COLOR words; words 5..7 unused)
+static void write_conv_entry(uint32_t *entry, const uint16_t dataR, const uint16_t dataG, const uint16_t dataB, bool invert_second) {
+    get_ser_diff_data(dataR, dataG, dataB, invert_second, entry);
+    entry[5] = 0;
+    entry[6] = 0;
+    entry[7] = 0;
+}
+#else
+//конвертор TMDS packing (6-bit fields, clock via PIO side-set)
+static uint64_t get_ser_diff_data(const uint16_t dataR, const uint16_t dataG, const uint16_t dataB) {
+    uint64_t out64 = 0;
+    for (int i = 0; i < 10; i++) {
+        out64 <<= 6;
+        if (i == 5) out64 <<= 2;
+        uint8_t bR = (dataR >> (9 - i)) & 1;
+        uint8_t bG = (dataG >> (9 - i)) & 1;
+        uint8_t bB = (dataB >> (9 - i)) & 1;
+
+        bR |= (bR ^ 1) << 1;
+        bG |= (bG ^ 1) << 1;
+        bB |= (bB ^ 1) << 1;
+
+        if (HDMI_PIN_invert_diffpairs) {
+            bR ^= 0b11;
+            bG ^= 0b11;
+            bB ^= 0b11;
+        }
+        uint8_t d6;
+        if (HDMI_PIN_RGB_notBGR) {
+            d6 = (bR << 4) | (bG << 2) | (bB << 0);
+        }
+        else {
+            d6 = (bB << 4) | (bG << 2) | (bR << 0);
+        }
+
+
+        out64 |= d6;
+    }
+    return out64;
+}
+
+// M1/M2/C2: one color entry = 2 x 64-bit words; the second symbol inverts
+// the diff pairs of the first (DC balance across repeated pixels).
+static void write_conv_entry(uint32_t *entry, const uint16_t dataR, const uint16_t dataG, const uint16_t dataB, bool invert_second) {
+    uint64_t* e64 = (uint64_t *)entry;
+    e64[0] = get_ser_diff_data(dataR, dataG, dataB);
+    e64[1] = invert_second ? (e64[0] ^ 0x0003ffffffffffffl) : e64[0];
+}
+#endif
+
+//конвертор TMDS
+static uint tmds_encoder(const uint8_t d8) {
+    int s1 = 0;
+    for (int i = 0; i < 8; i++) s1 += (d8 & (1 << i)) ? 1 : 0;
+    bool is_xnor = false;
+    if ((s1 > 4) || ((s1 == 4) && ((d8 & 1) == 0))) is_xnor = true;
+    uint16_t d_out = d8 & 1;
+    uint16_t qi = d_out;
+    for (int i = 1; i < 8; i++) {
+        d_out |= ((qi << 1) ^ (d8 & (1 << i))) ^ (is_xnor << i);
+        qi = d_out & (1 << i);
+    }
+
+    if (is_xnor) d_out |= 1 << 9;
+    else d_out |= 1 << 8;
+
+    return d_out;
+}
+
+static void pio_set_x(PIO pio, const int sm, uint32_t v) {
+    uint instr_shift = pio_encode_in(pio_x, 4);
+    uint instr_mov = pio_encode_mov(pio_x, pio_isr);
+    for (int i = 0; i < 8; i++) {
+        const uint32_t nibble = (v >> (i * 4)) & 0xf;
+        pio_sm_exec(pio, sm, pio_encode_set(pio_x, nibble));
+        pio_sm_exec(pio, sm, instr_shift);
+    }
+    pio_sm_exec(pio, sm, instr_mov);
+}
+
+static void __scratch_y("hdmi_driver") dma_handler_HDMI() {
+    static uint32_t inx_buf_dma;
+    static uint line = 0;
+    irq_inx++;
+
+    /* One 32-bit read and a compare; the handler runs from SRAM (__scratch_y)
+       and this costs a fraction of the memsets below. A line is ~31.7 us. */
+    {
+        static uint32_t last_us;
+        uint32_t now = time_us_32();
+        uint32_t gap = now - last_us;
+        last_us = now;
+        frank_hdmi_irqs++;
+        if (gap > frank_hdmi_gap_max) frank_hdmi_gap_max = gap;
+        if (gap > 64u) frank_hdmi_late++;
+    }
+
+    dma_hw->ints0 = 1u << dma_chan_ctrl;
+    dma_channel_set_read_addr(dma_chan_ctrl, &DMA_BUF_ADDR[inx_buf_dma & 1], false);
+
+    // Increment line counter with wrap at 524 (same as pico-snes-master)
+    line = line >= 524 ? 0 : line + 1;
+
+    // CRT scanline effect: on even lines in the content area, fill a black
+    // scanline buffer instead of skipping.  This produces alternating
+    // content / black output lines (classic CRT look).
+    #define VMARGIN_SCANLINES 16
+    #define CONTENT_SCANLINES (224*2)
+    if ((line & 1) == 0) {
+        if (crt_active) {
+            int sl = (int)line - VMARGIN_SCANLINES;
+            if (sl >= 0 && sl < CONTENT_SCANLINES) {
+                inx_buf_dma++;
+                uint8_t* activ_buf = (uint8_t *)dma_lines[inx_buf_dma & 1];
+                hdmi_memset_fast(activ_buf + 72, 0, 320);
+                hdmi_memset_fast(activ_buf + 48, BASE_HDMI_CTRL_INX, 24);
+                hdmi_memset_fast(activ_buf, BASE_HDMI_CTRL_INX + 1, 48);
+                hdmi_memset_fast(activ_buf + 392, BASE_HDMI_CTRL_INX, 8);
+            }
+        }
+        return;
+    }
+    inx_buf_dma++;
+
+    uint8_t* activ_buf = (uint8_t *)dma_lines[inx_buf_dma & 1];
+
+    // 224 SNES lines centered in 240 active lines: 16 blank scanlines top, 448 content, 16 blank bottom
+    if (line < (VMARGIN_SCANLINES + CONTENT_SCANLINES + VMARGIN_SCANLINES) ) {
+        // Active video region
+        uint8_t* output_buffer = activ_buf + 72; // Align sync
+
+        // Fill left margin (32 pixels for centering 256 in 320)
+        hdmi_memset_fast(output_buffer, 0, 32);
+        output_buffer += 32;
+
+        int snes_scanline = (int)line - VMARGIN_SCANLINES;
+        if (snes_scanline >= 0 && snes_scanline < CONTENT_SCANLINES) {
+            // Read from the front buffer (not currently being drawn to)
+            const uint8_t* input = &SCREEN[!current_buffer][(snes_scanline / 2) * graphics_buffer_width];
+
+            // Copy pixels using optimized assembly routine
+            hdmi_copy_scanline_asm(output_buffer, input, graphics_buffer_width, hdmi_color_substitute);
+        } else {
+            // Top/bottom margin: black
+            hdmi_memset_fast(output_buffer, 0, graphics_buffer_width);
+        }
+        output_buffer += graphics_buffer_width;
+
+        // Fill right margin
+        hdmi_memset_fast(output_buffer, 0, 32);
+
+        // Sync pulses
+        hdmi_memset_fast(activ_buf + 48, BASE_HDMI_CTRL_INX, 24);
+        hdmi_memset_fast(activ_buf, BASE_HDMI_CTRL_INX + 1, 48);
+        hdmi_memset_fast(activ_buf + 392, BASE_HDMI_CTRL_INX, 8);
+    }
+    else {
+        // VBlank area - apply pending palette at start of vblank
+        if (line == (VMARGIN_SCANLINES + CONTENT_SCANLINES + VMARGIN_SCANLINES + 1)) {
+            apply_pending_palette();
+        }
+        
+        if ((line >= 490) && (line < 492)) {
+            //кадровый синхроимпульс
+            //для выравнивания синхры
+            // --|_|---|_|---|_|----
+            //---|___________|-----
+            hdmi_memset_fast(activ_buf + 48, BASE_HDMI_CTRL_INX + 2, 352);
+            hdmi_memset_fast(activ_buf, BASE_HDMI_CTRL_INX + 3, 48);
+            //без выравнивания
+            // --|_|---|_|---|_|----
+            //-------|___________|----
+
+            // memset(activ_buf,BASE_HDMI_CTRL_INX+2,328);
+            // memset(activ_buf+328,BASE_HDMI_CTRL_INX+3,48);
+            // memset(activ_buf+376,BASE_HDMI_CTRL_INX+2,24);
+        }
+        else {
+            //ССИ без изображения
+            //для выравнивания синхры
+
+            hdmi_memset_fast(activ_buf + 48, BASE_HDMI_CTRL_INX, 352);
+            hdmi_memset_fast(activ_buf, BASE_HDMI_CTRL_INX + 1, 48);
+
+            // memset(activ_buf,BASE_HDMI_CTRL_INX,328);
+            // memset(activ_buf+328,BASE_HDMI_CTRL_INX+1,48);
+            // memset(activ_buf+376,BASE_HDMI_CTRL_INX,24);
+        };
+    }
+
+
+    // y=(y==524)?0:(y+1);
+    // inx_buf_dma++;
+}
+
+
+static inline void irq_remove_handler_DMA_core1() {
+    irq_set_enabled(VIDEO_DMA_IRQ, false);
+    irq_remove_handler(VIDEO_DMA_IRQ, irq_get_exclusive_handler(VIDEO_DMA_IRQ));
+}
+
+static inline void irq_set_exclusive_handler_DMA_core1() {
+    irq_set_exclusive_handler(VIDEO_DMA_IRQ, dma_handler_HDMI);
+    irq_set_priority(VIDEO_DMA_IRQ, 0);  // Highest priority for HDMI
+    irq_set_enabled(VIDEO_DMA_IRQ, true);
+}
+
+
+/* Move the scanline DMA interrupt between cores.
+ *
+ * irq_set_enabled() acts on the CALLING core's NVIC, while the handler itself
+ * lives in the shared vector table - so "which core services HDMI" is decided
+ * by which core last enabled it, not by any name.
+ *
+ * This matters because graphics_init() runs on core 0 before core 1 is
+ * launched (main.c: "Initialize HDMI on Core 0 ... critical for the ROM
+ * selector"), so despite being called irq_set_exclusive_handler_DMA_core1(),
+ * the interrupt ends up on CORE 0. That was survivable until the C2 PPU
+ * offload, which parks core 0 for ~10 ms of every 20 ms frame waiting on the
+ * slave. Miss enough scanline interrupts and the TMDS output underruns; the
+ * sink drops lock and reports NO SIGNAL several times a second while the
+ * emulator itself runs perfectly.
+ *
+ * Handing it to core 1 decouples the display from whatever core 0 is blocked
+ * on. Release before take, never the reverse: enabling on both cores at once
+ * would let two handlers race on the same DMA pointer state. */
+void graphics_hdmi_irq_release_this_core(void) {
+    irq_set_enabled(VIDEO_DMA_IRQ, false);
+}
+
+void graphics_hdmi_irq_take_this_core(void) {
+    irq_set_priority(VIDEO_DMA_IRQ, 0);   /* per-core; set it here too */
+    irq_set_enabled(VIDEO_DMA_IRQ, true);
+}
+
+void graphics_set_palette_hdmi(const uint8_t i, const uint32_t color888);
+
+//деинициализация - инициализация ресурсов
+static inline bool hdmi_init() {
+    //выключение прерывания DMA
+    if (VIDEO_DMA_IRQ == DMA_IRQ_0) {
+        dma_channel_set_irq0_enabled(dma_chan_ctrl, false);
+    }
+    else {
+        dma_channel_set_irq1_enabled(dma_chan_ctrl, false);
+    }
+
+    irq_remove_handler_DMA_core1();
+
+
+    //остановка всех каналов DMA
+    dma_hw->abort = (1 << dma_chan_ctrl) | (1 << dma_chan) | (1 << dma_chan_pal_conv) | (
+                        1 << dma_chan_pal_conv_ctrl);
+    while (dma_hw->abort) tight_loop_contents();
+
+    //выключение SM основной и конвертора
+
+#if ZERO2
+    pio_set_gpio_base(PIO_VIDEO, 16);
+    pio_set_gpio_base(PIO_VIDEO_ADDR, 16);
+#endif
+
+    // pio_sm_restart(PIO_VIDEO, SM_video);
+    pio_sm_set_enabled(PIO_VIDEO, SM_video, false);
+
+    //pio_sm_restart(PIO_VIDEO_ADDR, SM_conv);
+    pio_sm_set_enabled(PIO_VIDEO_ADDR, SM_conv, false);
+
+
+    //удаление программ из соответствующих PIO
+    pio_remove_program(PIO_VIDEO_ADDR, &pio_program_conv_addr_HDMI, offs_prg1);
+    pio_remove_program(PIO_VIDEO, &program_PIO_HDMI, offs_prg0);
+
+
+    offs_prg1 = pio_add_program(PIO_VIDEO_ADDR, &pio_program_conv_addr_HDMI);
+    offs_prg0 = pio_add_program(PIO_VIDEO, &program_PIO_HDMI);
+    // PIO X register holds base address for palette lookup (front buffer)
+    // BOARD_OLIMEX (Olimex): table is 8KiB-aligned and addressed with
+    // (base >> 13) in 19 bits (matching "in x, 19" in the conv program);
+    // M1/M2/C2 keep (base >> 12).
+#ifdef BOARD_OLIMEX
+    pio_set_x(PIO_VIDEO_ADDR, SM_conv, ((uint32_t)conv_color >> 13));
+#else
+    pio_set_x(PIO_VIDEO_ADDR, SM_conv, ((uint32_t)conv_color >> 12));
+#endif
+
+    // Initialize palette conversion (skip HDMI sync-control indices, but initialize all others)
+    for (int ci = 0; ci < BASE_HDMI_CTRL_INX; ci++) graphics_set_palette_hdmi(ci, palette[ci]);
+    for (int ci = BASE_HDMI_CTRL_INX + 4; ci < 256; ci++) {
+        if (palette[ci] == 0) palette[ci] = 0x000000;
+        graphics_set_palette_hdmi(ci, palette[ci]);
+    }
+
+    //240-243 служебные данные(синхра) напрямую вносим в массив -конвертер
+    // (second symbol NOT inverted for sync/control codes)
+    const uint16_t b0 = 0b1101010100;
+    const uint16_t b1 = 0b0010101011;
+    const uint16_t b2 = 0b0101010100;
+    const uint16_t b3 = 0b1010101011;
+    const int base_inx = BASE_HDMI_CTRL_INX;
+
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 0)], b0, b0, b3, false);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 1)], b0, b0, b2, false);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 2)], b0, b0, b1, false);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 3)], b0, b0, b0, false);
+
+    //настройка PIO SM для конвертации
+
+    pio_sm_config c_c = pio_get_default_sm_config();
+    sm_config_set_wrap(&c_c, offs_prg1, offs_prg1 + (pio_program_conv_addr_HDMI.length - 1));
+    sm_config_set_in_shift(&c_c, true, false, 32);
+
+    pio_sm_init(PIO_VIDEO_ADDR, SM_conv, offs_prg1, &c_c);
+    pio_sm_set_enabled(PIO_VIDEO_ADDR, SM_conv, true);
+
+    //настройка PIO SM для вывода данных
+    c_c = pio_get_default_sm_config();
+    sm_config_set_wrap(&c_c, offs_prg0, offs_prg0 + (program_PIO_HDMI.length - 1));
+
+#ifdef BOARD_OLIMEX
+    // BOARD_OLIMEX (Olimex): NO side-set - the clock pair is embedded in
+    // the serialized data (bits 2/3 of each 8-bit field). All 8 HDMI pins
+    // (12..19) are plain PIO outputs with the same pad settings as M1/M2
+    // (12 mA drive, fast slew).
+    for (int i = 0; i < 8; i++) {
+        pio_gpio_init(PIO_VIDEO, HDMI_BASE_PIN + i);
+        gpio_set_drive_strength(HDMI_BASE_PIN + i, GPIO_DRIVE_STRENGTH_12MA);
+        gpio_set_slew_rate(HDMI_BASE_PIN + i, GPIO_SLEW_RATE_FAST);
+    }
+    // Idle CK pair high (same idle state as the M1/M2 side-set setup)
+    pio_sm_set_pins_with_mask(PIO_VIDEO, SM_video, 3u << HDMI_PIN_CKN, 3u << HDMI_PIN_CKN);
+    pio_sm_set_pindirs_with_mask(PIO_VIDEO, SM_video, 3u << HDMI_PIN_CKN, 3u << HDMI_PIN_CKN);
+    // All 8 serializer pins are outputs
+    pio_sm_set_consecutive_pindirs(PIO_VIDEO, SM_video, HDMI_BASE_PIN, 8, true);
+    //конфигурация пинов на выход
+    sm_config_set_out_pins(&c_c, HDMI_BASE_PIN, 8);
+#else
+    //настройка side set
+    sm_config_set_sideset_pins(&c_c,beginHDMI_PIN_clk);
+    sm_config_set_sideset(&c_c, 2,false,false);
+    for (int i = 0; i < 2; i++) {
+        pio_gpio_init(PIO_VIDEO, beginHDMI_PIN_clk + i);
+        gpio_set_drive_strength(beginHDMI_PIN_clk + i, GPIO_DRIVE_STRENGTH_12MA);
+        gpio_set_slew_rate(beginHDMI_PIN_clk + i, GPIO_SLEW_RATE_FAST);
+    }
+
+#if ZERO2
+    // Настройка направлений пинов для state machines
+    pio_sm_set_consecutive_pindirs(PIO_VIDEO, SM_video, HDMI_BASE_PIN, 8, true);
+    pio_sm_set_consecutive_pindirs(PIO_VIDEO_ADDR, SM_conv, HDMI_BASE_PIN, 8, true);
+
+    uint64_t mask64 = (uint64_t)(3u << beginHDMI_PIN_clk);
+    pio_sm_set_pins_with_mask64(PIO_VIDEO, SM_video, mask64, mask64);
+    pio_sm_set_pindirs_with_mask64(PIO_VIDEO, SM_video, mask64, mask64);
+    // пины
+#else
+    pio_sm_set_pins_with_mask(PIO_VIDEO, SM_video, 3u << beginHDMI_PIN_clk, 3u << beginHDMI_PIN_clk);
+    pio_sm_set_pindirs_with_mask(PIO_VIDEO, SM_video, 3u << beginHDMI_PIN_clk, 3u << beginHDMI_PIN_clk);
+    // пины
+#endif
+
+    for (int i = 0; i < 6; i++) {
+        gpio_set_slew_rate(beginHDMI_PIN_data + i, GPIO_SLEW_RATE_FAST);
+        pio_gpio_init(PIO_VIDEO, beginHDMI_PIN_data + i);
+        gpio_set_drive_strength(beginHDMI_PIN_data + i, GPIO_DRIVE_STRENGTH_12MA);
+        gpio_set_slew_rate(beginHDMI_PIN_data + i, GPIO_SLEW_RATE_FAST);
+    }
+    pio_sm_set_consecutive_pindirs(PIO_VIDEO, SM_video, beginHDMI_PIN_data, 6, true);
+    //конфигурация пинов на выход
+    sm_config_set_out_pins(&c_c, beginHDMI_PIN_data, 6);
+#endif
+
+    //
+#ifdef BOARD_OLIMEX
+    // 4 fields x 8 bits = 32 bits per pulled word (autopull)
+    sm_config_set_out_shift(&c_c, true, true, 32);
+#else
+    sm_config_set_out_shift(&c_c, true, true, 30);
+#endif
+    sm_config_set_fifo_join(&c_c, PIO_FIFO_JOIN_TX);
+
+    int hdmi_hz = graphics_get_video_mode(get_video_mode()).freq;
+    sm_config_set_clkdiv(&c_c, (clock_get_hz(clk_sys) / 252000000.0f) * (60 / hdmi_hz));
+    pio_sm_init(PIO_VIDEO, SM_video, offs_prg0, &c_c);
+    pio_sm_set_enabled(PIO_VIDEO, SM_video, true);
+
+    //настройки DMA
+    // Line buffers sit right after the conversion table (100 words apart)
+    dma_lines[0] = &conv_color[CONV_TABLE_WORDS];
+    dma_lines[1] = &conv_color[CONV_TABLE_WORDS + 100];
+
+    //основной рабочий канал
+    dma_channel_config cfg_dma = dma_channel_get_default_config(dma_chan);
+    channel_config_set_transfer_data_size(&cfg_dma, DMA_SIZE_8);
+    channel_config_set_chain_to(&cfg_dma, dma_chan_ctrl); // chain to other channel
+    /* Beat every other master to the bus. This channel feeds the TMDS
+       serialiser and has a hard per-scanline deadline; the C2 link's bulk
+       DMA moves 57 KB of framebuffer plus the PPU stream every frame at
+       default priority, and losing arbitration to it underruns the
+       serialiser. An underrun is not a glitchy pixel - it breaks the signal,
+       and the sink reports NO SIGNAL while the emulator runs normally. */
+    channel_config_set_high_priority(&cfg_dma, true);
+
+    channel_config_set_read_increment(&cfg_dma, true);
+    channel_config_set_write_increment(&cfg_dma, false);
+
+
+    uint dreq = DREQ_PIO1_TX0 + SM_conv;
+    if (PIO_VIDEO_ADDR == pio0) dreq = DREQ_PIO0_TX0 + SM_conv;
+
+    channel_config_set_dreq(&cfg_dma, dreq);
+
+    dma_channel_configure(
+        dma_chan,
+        &cfg_dma,
+        &PIO_VIDEO_ADDR->txf[SM_conv], // Write address
+        &dma_lines[0][0], // read address
+        400, //
+        false // Don't start yet
+    );
+
+    //контрольный канал для основного
+    cfg_dma = dma_channel_get_default_config(dma_chan_ctrl);
+    channel_config_set_transfer_data_size(&cfg_dma, DMA_SIZE_32);
+    channel_config_set_chain_to(&cfg_dma, dma_chan); // chain to other channel
+    /* Beat every other master to the bus. This channel feeds the TMDS
+       serialiser and has a hard per-scanline deadline; the C2 link's bulk
+       DMA moves 57 KB of framebuffer plus the PPU stream every frame at
+       default priority, and losing arbitration to it underruns the
+       serialiser. An underrun is not a glitchy pixel - it breaks the signal,
+       and the sink reports NO SIGNAL while the emulator runs normally. */
+    channel_config_set_high_priority(&cfg_dma, true);
+
+    channel_config_set_read_increment(&cfg_dma, false);
+    channel_config_set_write_increment(&cfg_dma, false);
+
+    DMA_BUF_ADDR[0] = &dma_lines[0][0];
+    DMA_BUF_ADDR[1] = &dma_lines[1][0];
+
+    dma_channel_configure(
+        dma_chan_ctrl,
+        &cfg_dma,
+        &dma_hw->ch[dma_chan].read_addr, // Write address
+        &DMA_BUF_ADDR[0], // read address
+        1, //
+        false // Don't start yet
+    );
+
+    //канал - конвертер палитры
+
+    cfg_dma = dma_channel_get_default_config(dma_chan_pal_conv);
+    channel_config_set_transfer_data_size(&cfg_dma, DMA_SIZE_32);
+    channel_config_set_chain_to(&cfg_dma, dma_chan_pal_conv_ctrl); // chain to other channel
+
+    channel_config_set_read_increment(&cfg_dma, true);
+    channel_config_set_write_increment(&cfg_dma, false);
+
+    dreq = DREQ_PIO1_TX0 + SM_video;
+    if (PIO_VIDEO == pio0) dreq = DREQ_PIO0_TX0 + SM_video;
+
+    channel_config_set_dreq(&cfg_dma, dreq);
+
+    dma_channel_configure(
+        dma_chan_pal_conv,
+        &cfg_dma,
+        &PIO_VIDEO->txf[SM_video], // Write address
+        &conv_color[0], // read address
+#ifdef BOARD_OLIMEX
+        5, // 5 words per color lookup: 2 symbols x 10 fields x 8 bits = 160 bits
+#else
+        4, //
+#endif
+        false // Don't start yet
+    );
+
+    //канал управления конвертером палитры
+
+    cfg_dma = dma_channel_get_default_config(dma_chan_pal_conv_ctrl);
+    channel_config_set_transfer_data_size(&cfg_dma, DMA_SIZE_32);
+    channel_config_set_chain_to(&cfg_dma, dma_chan_pal_conv); // chain to other channel
+
+    channel_config_set_read_increment(&cfg_dma, false);
+    channel_config_set_write_increment(&cfg_dma, false);
+
+    dreq = DREQ_PIO1_RX0 + SM_conv;
+    if (PIO_VIDEO_ADDR == pio0) dreq = DREQ_PIO0_RX0 + SM_conv;
+
+    channel_config_set_dreq(&cfg_dma, dreq);
+
+    dma_channel_configure(
+        dma_chan_pal_conv_ctrl,
+        &cfg_dma,
+        &dma_hw->ch[dma_chan_pal_conv].read_addr, // Write address
+        &PIO_VIDEO_ADDR->rxf[SM_conv], // read address
+        1, //
+        true // start yet
+    );
+
+    //стартуем прерывание и канал
+    if (VIDEO_DMA_IRQ == DMA_IRQ_0) {
+        dma_channel_acknowledge_irq0(dma_chan_ctrl);
+        dma_channel_set_irq0_enabled(dma_chan_ctrl, true);
+    }
+    else {
+        dma_channel_acknowledge_irq1(dma_chan_ctrl);
+        dma_channel_set_irq1_enabled(dma_chan_ctrl, true);
+    }
+
+    irq_set_exclusive_handler_DMA_core1();
+
+    dma_start_channel_mask((1u << dma_chan_ctrl));
+
+    return true;
+};
+
+void graphics_set_palette_hdmi(uint8_t i, uint32_t color888) {
+    // Store color and update TMDS immediately
+    // (This is safe because S9xFixColourBrightness is called between frames)
+    color888 &= 0x00ffffff;
+    palette[i] = color888;
+
+    // Keep substitute map for reserved indices 251-254 in sync.
+    // Cheap: O(4) when a normal entry changes, O(4*256) only when the
+    // target itself moves (reserved index 251-254 changed).
+    if (i >= BASE_HDMI_CTRL_INX && i <= BASE_HDMI_CTRL_INX + 3) {
+        hdmi_recompute_color_substitute();
+    } else {
+        hdmi_update_color_substitute_one(i);
+    }
+
+    // Don't write to hardware palette for HDMI control indices (251-254), but allow 255 (bgcolor)
+    if ((i >= BASE_HDMI_CTRL_INX) && (i != 255)) return;
+
+    // Apply greyscale conversion if active
+    uint32_t display_color = greyscale_active ? rgb_to_grey(color888) : color888;
+
+    const uint8_t R = (display_color >> 16) & 0xff;
+    const uint8_t G = (display_color >> 8) & 0xff;
+    const uint8_t B = (display_color >> 0) & 0xff;
+    // The second symbol inverts the data diff pairs of the first (DC balance
+    // across repeated pixels) - write_conv_entry handles both geometries
+    // (BOARD_OLIMEX 8-word entries, M1/M2/C2 2 x 64-bit).
+    write_conv_entry(&conv_color[i * CONV_WORDS_PER_COLOR],
+                     tmds_encode(R), tmds_encode(G), tmds_encode(B), true);
+}
+
+// Mark that a full palette update is needed (no longer used - kept for API compatibility)
+void graphics_request_palette_update(void) {
+    // Immediate conversion now happens in graphics_set_palette_hdmi()
+}
+
+// Convert all palette entries to TMDS format (called during vblank)
+void graphics_convert_all_palette(void) {
+    // Convert first 251 colors (0-250) - skip HDMI control indices
+    for (int i = 0; i < BASE_HDMI_CTRL_INX; i++) {
+        uint32_t color888 = greyscale_active ? rgb_to_grey(palette[i]) : palette[i];
+        const uint8_t R = (color888 >> 16) & 0xff;
+        const uint8_t G = (color888 >> 8) & 0xff;
+        const uint8_t B = (color888 >> 0) & 0xff;
+        write_conv_entry(&conv_color[i * CONV_WORDS_PER_COLOR],
+                         tmds_encode(R), tmds_encode(G), tmds_encode(B), true);
+    }
+
+    // Also update color 255 (bgcolor)
+    uint32_t c255 = greyscale_active ? rgb_to_grey(palette[255]) : palette[255];
+    const uint8_t R = (c255 >> 16) & 0xff;
+    const uint8_t G = (c255 >> 8) & 0xff;
+    const uint8_t B = (c255 >> 0) & 0xff;
+    write_conv_entry(&conv_color[255 * CONV_WORDS_PER_COLOR],
+                     tmds_encode(R), tmds_encode(G), tmds_encode(B), true);
+
+    // Restore sync colors
+    graphics_restore_sync_colors();
+
+    // Keep substitute map up to date for any accidental use of reserved indices
+    hdmi_recompute_color_substitute();
+}
+
+// Restore sync colors after palette update (called during vblank)
+// Apply pending palette during vblank
+static void apply_pending_palette(void) {
+    if (!full_palette_update_pending) return;
+    
+    // Convert all software palette to TMDS
+    graphics_convert_all_palette();
+    
+    full_palette_update_pending = false;
+};
+
+#define RGB888(r, g, b) ((r<<16) | (g << 8 ) | b )
+
+void graphics_init_hdmi() {
+    // PIO и DMA
+    SM_video = pio_claim_unused_sm(PIO_VIDEO, true);
+    SM_conv = pio_claim_unused_sm(PIO_VIDEO_ADDR, true);
+    dma_chan_ctrl = dma_claim_unused_channel(true);
+    dma_chan = dma_claim_unused_channel(true);
+    dma_chan_pal_conv_ctrl = dma_claim_unused_channel(true);
+    dma_chan_pal_conv = dma_claim_unused_channel(true);
+
+    hdmi_init();
+    
+    // Initialize palette to all black and immediately convert to TMDS
+    for (int i = 0; i < 256; i++) {
+        palette[i] = 0;
+    }
+    graphics_convert_all_palette();
+}
+
+void graphics_set_bgcolor_hdmi(uint32_t color888) //определяем зарезервированный цвет в палитре
+{
+    graphics_set_palette_hdmi(255, color888);
+};
+
+void graphics_restore_sync_colors(void) {
+    // Restore HDMI sync control colors after palette updates
+    // (second symbol NOT inverted for sync/control codes)
+    const uint16_t b0 = 0b1101010100;
+    const uint16_t b1 = 0b0010101011;
+    const uint16_t b2 = 0b0101010100;
+    const uint16_t b3 = 0b1010101011;
+    const int base_inx = BASE_HDMI_CTRL_INX;
+
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 0)], b0, b0, b3, false);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 1)], b0, b0, b2, false);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 2)], b0, b0, b1, false);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 3)], b0, b0, b0, false);
+}
+
+void graphics_set_mode(enum graphics_mode_t mode) {
+    hdmi_graphics_mode = mode;
+}
+
+// Debug function to get palette value
+uint32_t graphics_get_palette(uint8_t i) {
+    return palette[i];
+}
+
+// Wrappers for existing API
+void graphics_init(g_out g_out) {
+    graphics_init_hdmi();
+}
+
+void graphics_set_palette(uint8_t i, uint32_t color888) {
+    graphics_set_palette_hdmi(i, color888);
+}
+
+void graphics_set_bgcolor(uint32_t color888) {
+    graphics_set_bgcolor_hdmi(color888);
+}
+
+void startVIDEO(uint8_t vol) {
+    // Stub
+}
+
+void set_palette(uint8_t n) {
+    // Stub
+}

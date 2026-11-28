@@ -1,0 +1,25 @@
+# Build directories
+build/
+build-*/
+build.log
+
+# Third party dependencies
+third_party/
+
+# IDE
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+/release
+.githooks/
+
+# Game data / metadata — NEVER publish (copyrighted game descriptions and
+# cover-art from the upstream sdcard bundle; ROMs are user-supplied anyway)
+sdcard/metadata.zip
+*.smc
+*.sfc
+*.fig
